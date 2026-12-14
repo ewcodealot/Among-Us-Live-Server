@@ -12,6 +12,7 @@ const frontendPath = path.join(__dirname, '../Among-Us-Live-Mobile-System');
 const defaultConfig = require(path.join(frontendPath, 'System', 'defaultconfig.json'));
 const INACTIVE_PLAYER_GRACE_MS = 3 * 60 * 1000;
 const KILL_CHALLENGE_TTL_MS = 60 * 1000;
+const PLAYER_ICON_ROTATION_MS = 60 * 1000;
 const PLAYER_ICON_OPTIONS = [
     { name: 'Rocket', icon: 'rocket_launch' },
     { name: 'Satellite', icon: 'satellite_alt' },
@@ -228,6 +229,60 @@ function shuffle(array) {
 
 function getRandomPlayerIcon() {
     return PLAYER_ICON_OPTIONS[Math.floor(Math.random() * PLAYER_ICON_OPTIONS.length)];
+}
+
+function rotatePlayerIcons(game) {
+    game.players.forEach(player => {
+        const availableIcons = PLAYER_ICON_OPTIONS.filter(option => option.icon !== player.icon?.icon);
+        player.icon = availableIcons[Math.floor(Math.random() * availableIcons.length)];
+        if (player.connected && player.id) {
+            io.to(player.id).emit('player:icon_updated', {
+                icon: player.icon.icon,
+                iconLabel: player.icon.name
+            });
+        }
+    });
+}
+
+function pausePlayerIconRotation(game) {
+    if (!game.playerIconRotationTimeout) return;
+
+    clearTimeout(game.playerIconRotationTimeout);
+    game.playerIconRotationTimeout = null;
+    game.playerIconRotationRemainingMs = Math.max(
+        0,
+        game.playerIconRotationEndsAt - Date.now()
+    );
+    game.playerIconRotationEndsAt = null;
+}
+
+function schedulePlayerIconRotation(roomCode, game) {
+    if (game.status !== 'playing' || game.openKillPickerIds.size > 0) return;
+
+    game.playerIconRotationEndsAt = Date.now() + game.playerIconRotationRemainingMs;
+    game.playerIconRotationTimeout = setTimeout(() => {
+        game.playerIconRotationTimeout = null;
+        game.playerIconRotationEndsAt = null;
+        if (activeGames[roomCode] !== game || game.status !== 'playing' ||
+            game.openKillPickerIds.size > 0) {
+            return;
+        }
+
+        rotatePlayerIcons(game);
+        game.playerIconRotationRemainingMs = PLAYER_ICON_ROTATION_MS;
+        schedulePlayerIconRotation(roomCode, game);
+    }, game.playerIconRotationRemainingMs);
+}
+
+function resumePlayerIconRotation(roomCode, game) {
+    if (game.playerIconRotationTimeout || game.openKillPickerIds.size > 0) return;
+    schedulePlayerIconRotation(roomCode, game);
+}
+
+function stopPlayerIconRotation(game) {
+    clearTimeout(game.playerIconRotationTimeout);
+    game.playerIconRotationTimeout = null;
+    game.playerIconRotationEndsAt = null;
 }
 
 function getConnectedPlayers(game) {
@@ -467,6 +522,8 @@ function endGame(roomCode, game, result) {
 
     game.status = 'ended';
     Object.keys(game.timerTimeouts || {}).forEach(name => clearGameTimerTimeout(game, name));
+    stopPlayerIconRotation(game);
+    game.openKillPickerIds.clear();
     game.endedAt = Date.now();
     game.endResult = result;
     game.players.forEach(player => {
@@ -483,6 +540,8 @@ function endGame(roomCode, game, result) {
 function removeGame(roomCode, game) {
     if (activeGames[roomCode] !== game) return false;
 
+    stopPlayerIconRotation(game);
+    game.openKillPickerIds.clear();
     game.players.forEach(player => {
         clearTimeout(player.disconnectTimer);
         player.disconnectTimer = null;
@@ -571,6 +630,10 @@ io.on('connection', (socket) => {
             pendingDeaths: [],
             activeSabotage: null,
             timerTimeouts: {},
+            playerIconRotationTimeout: null,
+            playerIconRotationEndsAt: null,
+            playerIconRotationRemainingMs: PLAYER_ICON_ROTATION_MS,
+            openKillPickerIds: new Set(),
             killCooldownUntil: 0,
             sabotageCooldownUntil: 0,
             discussionEndsAt: null,
@@ -729,6 +792,10 @@ io.on('connection', (socket) => {
             }
             const player = game.players.find(existingPlayer => existingPlayer.id === socket.id);
             if (player) {
+                if (game.openKillPickerIds.delete(socket.id) && game.openKillPickerIds.size === 0) {
+                    resumePlayerIconRotation(code, game);
+                }
+                player.killChallenge = null;
                 const playerName = player.name;
                 player.connected = false;
                 player.id = null;
@@ -769,6 +836,9 @@ io.on('connection', (socket) => {
         game.meetingBodyName = null;
         game.pendingDeaths = [];
         game.activeSabotage = null;
+        stopPlayerIconRotation(game);
+        game.openKillPickerIds.clear();
+        game.playerIconRotationRemainingMs = PLAYER_ICON_ROTATION_MS;
         Object.keys(game.timerTimeouts).forEach(name => clearGameTimerTimeout(game, name));
         game.killCooldownUntil = 0;
         game.sabotageCooldownUntil = 0;
@@ -803,6 +873,8 @@ io.on('connection', (socket) => {
             player.role = isImpostor ? 'Impostor' : 'Crewmate';
             player.team = player.role;
             player.icon = getRandomPlayerIcon();
+            player.killChallenge = null;
+            player.previousKillChoices = [];
             player.tasks = assignedTasks;
             player.dead = false;
             player.votedOut = false;
@@ -820,6 +892,7 @@ io.on('connection', (socket) => {
 
         // 3. Update game status and notify host
         game.status = 'playing';
+        schedulePlayerIconRotation(roomCode, game);
         if (game.timerSettings.game.enabled) {
             setGameTimerTimeout(roomCode, game, 'game', game.gameTimerRemainingMs, () => {
                 endGame(roomCode, game, {
@@ -1151,6 +1224,31 @@ io.on('connection', (socket) => {
         socket.emit('player:report_result', { success: true });
     });
 
+    socket.on('player:kill_picker_state', ({ open } = {}) => {
+        const gameEntry = Object.entries(activeGames).find(([, game]) =>
+            game.players.some(player => player.id === socket.id)
+        );
+        if (!gameEntry) return;
+
+        const [roomCode, game] = gameEntry;
+        const player = game.players.find(existingPlayer => existingPlayer.id === socket.id);
+        if (!player) return;
+
+        if (open === true) {
+            if (game.status !== 'playing' || player.role !== 'Impostor' || player.dead) return;
+            if (!game.openKillPickerIds.has(socket.id)) {
+                const shouldPause = game.openKillPickerIds.size === 0;
+                game.openKillPickerIds.add(socket.id);
+                if (shouldPause) pausePlayerIconRotation(game);
+            }
+            return;
+        }
+
+        if (game.openKillPickerIds.delete(socket.id) && game.openKillPickerIds.size === 0) {
+            resumePlayerIconRotation(roomCode, game);
+        }
+    });
+
     socket.on('player:kill_challenge', ({ targetId } = {}) => {
         const gameEntry = Object.entries(activeGames).find(([, game]) =>
             game.players.some(player => player.id === socket.id)
@@ -1192,9 +1290,15 @@ io.on('connection', (socket) => {
             return;
         }
 
+        const previousChoiceIcons = new Set(
+            (player.previousKillChoices || []).map(choice => choice.icon)
+        );
+        const availableChoices = PLAYER_ICON_OPTIONS.filter(option =>
+            option.icon !== target.icon.icon && !previousChoiceIcons.has(option.icon)
+        );
         const choices = shuffle([
             target.icon,
-            ...shuffle(PLAYER_ICON_OPTIONS.filter(option => option.icon !== target.icon.icon)).slice(0, 5)
+            ...shuffle(availableChoices).slice(0, 5)
         ]);
         const challengeId = crypto.randomBytes(16).toString('hex');
         player.killChallenge = {
@@ -1259,8 +1363,17 @@ io.on('connection', (socket) => {
         player.killChallenge = null;
         if (!challenge || challenge.challengeId !== challengeId ||
             challenge.targetId !== target.id || challenge.expiresAt < Date.now() ||
-            !challenge.choices.some(choice => choice.icon === selectedIcon) ||
-            selectedIcon !== target.icon?.icon) {
+            !challenge.choices.some(choice => choice.icon === selectedIcon)) {
+            socket.emit('player:kill_result', {
+                success: false,
+                message: 'Icon check expired. Select the player again and try once more.'
+            });
+            return;
+        }
+
+        if (selectedIcon !== target.icon?.icon) {
+            player.previousKillChoices = challenge.choices;
+            rotatePlayerIcons(game);
             socket.emit('player:kill_result', {
                 success: false,
                 message: 'Incorrect icon. Select the player again and try once more.'
@@ -1268,6 +1381,7 @@ io.on('connection', (socket) => {
             return;
         }
 
+        player.previousKillChoices = [];
         target.dead = true;
         target.role = 'Dead';
         game.killHistory.push({
